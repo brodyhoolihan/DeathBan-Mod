@@ -24,6 +24,10 @@ public class DynamicDeathBanConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
     private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("dynamicdeathban.json");
 
+    public static final int CONFIG_VERSION = 2;
+    /** Used to add new default settings to older config files automatically. */
+    public int configVersion = 0;
+
     public boolean enabled = true;
 
     /** Ban screen / kick message. Supports & color codes. Placeholders: %cause% %duration% %player% */
@@ -52,6 +56,27 @@ public class DynamicDeathBanConfig {
      * listed here uses DEFAULT.
      */
     public LinkedHashMap<String, List<String>> causes = defaultCauses();
+
+    /**
+     * Which KILLING ENTITY belongs to which cause (checked before the damage-type causes above).
+     * Default: creepers get their own CREEPER cause instead of ENTITY_EXPLOSION.
+     * Add more, e.g. "WARDEN": ["minecraft:warden"], then give WARDEN a duration in "durations".
+     */
+    public LinkedHashMap<String, List<String>> entityCauses = defaultEntityCauses();
+
+    /** Ban hammer: any item enchanted with /ddb enchant causes a deathban when it kills a player. */
+    public BanItemConfig banItem = new BanItemConfig();
+
+    public static class BanItemConfig {
+        public boolean enabled = true;
+        /** Time used by "/ddb enchant" when you don't give one. */
+        public String defaultDuration = "1d";
+        /** Shown as %cause% in the ban message and announcement. */
+        public String label = "ban hammer";
+        public boolean glint = true;
+        /** Lore line added to the item. Empty = none. Placeholder: %duration% */
+        public String lore = "&c\u2620 Deathban: &f%duration%";
+    }
 
     /**
      * Optional extra rules checked BEFORE the causes above, for very specific deaths
@@ -83,6 +108,10 @@ public class DynamicDeathBanConfig {
     // ------------------------------------------------------------------ resolution
 
     public Resolved resolve(ServerPlayer p, DamageSource src) {
+        if (banItem != null && banItem.enabled) {
+            String d = BanItem.durationFor(p, src);
+            if (d != null) return new Resolved("BAN_ITEM", banItem.label, d);
+        }
         for (Rule r : customRules) {
             if (r.matches(p, src)) return new Resolved("CUSTOM", r.name, r.duration);
         }
@@ -98,6 +127,13 @@ public class DynamicDeathBanConfig {
         // Same as Bukkit's getKiller(): the last player who hurt you recently, or a direct player attacker.
         if ((src.getEntity() instanceof Player && src.getEntity() != p) || p.getLastHurtByPlayer() != null) {
             return "PLAYER_KILL";
+        }
+        Entity killer = src.getEntity();
+        if (killer != null && entityCauses != null) {
+            String killerId = BuiltInRegistries.ENTITY_TYPE.getKey(killer.getType()).toString();
+            for (Map.Entry<String, List<String>> en : entityCauses.entrySet()) {
+                if (en.getValue().contains(killerId)) return en.getKey();
+            }
         }
         if (src.is(DamageTypeTags.IS_EXPLOSION)) {
             return (src.getEntity() != null || src.getDirectEntity() != null) ? "ENTITY_EXPLOSION" : "BLOCK_EXPLOSION";
@@ -147,6 +183,9 @@ public class DynamicDeathBanConfig {
         m.put("VOID", "30m");
         m.put("BLOCK_EXPLOSION", "2h");
         m.put("ENTITY_EXPLOSION", "2h");
+        m.put("CREEPER", "2h");           // creeper explosions (split from ENTITY_EXPLOSION)
+        m.put("ANVIL_DRIPSTONE", "1h");   // falling anvils, falling/pointed dripstone
+        m.put("MAGMA_BLOCK", "1h");       // standing on magma blocks
         m.put("CONTACT", "1h");           // cactus / berry bush
         m.put("LIGHTNING", "1h");
         m.put("MAGIC", "1h");
@@ -176,6 +215,14 @@ public class DynamicDeathBanConfig {
         m.put("WITHER", mc("wither"));
         m.put("FREEZE", mc("freeze"));
         m.put("SUICIDE", mc("generic_kill"));
+        m.put("ANVIL_DRIPSTONE", mc("falling_anvil", "falling_stalactite", "stalagmite"));
+        m.put("MAGMA_BLOCK", mc("hot_floor"));
+        return m;
+    }
+
+    private static LinkedHashMap<String, List<String>> defaultEntityCauses() {
+        LinkedHashMap<String, List<String>> m = new LinkedHashMap<>();
+        m.put("CREEPER", mc("creeper"));
         return m;
     }
 
@@ -192,15 +239,37 @@ public class DynamicDeathBanConfig {
             if (Files.exists(FILE)) {
                 DynamicDeathBanConfig c = GSON.fromJson(Files.readString(FILE, StandardCharsets.UTF_8),
                         DynamicDeathBanConfig.class);
-                if (c != null) return c;
+                if (c != null) {
+                    if (c.migrate()) c.save();
+                    return c;
+                }
             }
         } catch (Exception e) {
             DynamicDeathBan.LOG.error("Could not read dynamicdeathban.json, using defaults", e);
             return new DynamicDeathBanConfig();
         }
         DynamicDeathBanConfig c = new DynamicDeathBanConfig();
+        c.configVersion = CONFIG_VERSION;
         c.save();
         return c;
+    }
+
+    /** Adds settings introduced in newer versions to an older config file. Returns true if the file changed. */
+    private boolean migrate() {
+        if (configVersion >= CONFIG_VERSION) return false;
+        DynamicDeathBanConfig d = new DynamicDeathBanConfig();
+        if (durations == null) durations = d.durations;
+        if (causes == null) causes = d.causes;
+        for (String k : List.of("CREEPER", "ANVIL_DRIPSTONE", "MAGMA_BLOCK")) {
+            durations.putIfAbsent(k, d.durations.get(k));
+        }
+        for (String k : List.of("ANVIL_DRIPSTONE", "MAGMA_BLOCK")) {
+            causes.putIfAbsent(k, d.causes.get(k));
+        }
+        if (entityCauses == null) entityCauses = d.entityCauses;
+        if (banItem == null) banItem = d.banItem;
+        configVersion = CONFIG_VERSION;
+        return true;
     }
 
     public void save() {
